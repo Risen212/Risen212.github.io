@@ -25,7 +25,9 @@ import csv
 import hashlib
 import html
 import io
+import json
 import os
+import re
 import shutil
 import socket
 import sqlite3
@@ -69,6 +71,41 @@ LABELS: dict[str, list[str]] = {
         "a photo of a whiteboard with writing and diagrams",
         "a photo of a chalkboard",
     ],
+    "meme": [
+        "an internet meme with a text caption",
+        "an image macro meme with bold white text",
+        "a funny picture with a caption",
+        "a good morning greeting image with decorative text",
+        "an inspirational quote image",
+        "a cartoon or comic strip",
+        "a screenshot of a social media post",
+    ],
+    "screen_photo": [
+        "a photo of a computer monitor taken with a phone",
+        "a photo of a laptop screen",
+        "a photo of a TV screen",
+        "a photo of a projector slide in a presentation",
+        "a photo of a presentation slide on a screen in a meeting room",
+    ],
+    "sensitive": [
+        "a photo of a credit card",
+        "a photo of a bank card",
+        "a photo of a passport",
+        "a photo of a driver's license",
+        "a photo of an ID card",
+        "a photo of a boarding pass",
+        "a photo of a bank check",
+        "a QR code",
+        "a barcode",
+    ],
+    "accidental": [
+        "an accidental photo taken inside a pocket",
+        "a finger covering the camera lens",
+        "an accidental photo of the floor",
+        "an accidental photo of the ceiling",
+        "an almost completely black photo",
+        "a blank, featureless photo",
+    ],
     "normal": [
         "a photo of people",
         "a photo of a person",
@@ -90,6 +127,10 @@ LABELS: dict[str, list[str]] = {
         "a photo of a house or room",
         "a photo of a car",
         "a photo of flowers",
+        "a photo taken at night",
+        "a photo of fireworks",
+        "a photo of a concert",
+        "a photo of a sunset",
     ],
 }
 CONTENT_JUNK = [c for c in LABELS if c != "normal"]
@@ -101,12 +142,35 @@ BLUR_PROMPTS = {
     "sharp": ["a sharp photo", "an in-focus photo", "a clear, detailed photo",
               "a crisp, well focused picture"],
 }
-JUNK_CATEGORIES = CONTENT_JUNK + ["blurry"]
+JUNK_CATEGORIES = CONTENT_JUNK + ["blurry", "tiny"]
+
+# "meme" is only flagged when CLIP agrees AND the file looks forwarded/downloaded:
+# no camera make/model in EXIF, or a messaging/download file or folder name.
+# (WhatsApp strips EXIF from real family photos too, so no-EXIF alone never flags.)
+FORWARD_NAME_PATTERNS = [
+    r"^IMG-\d{8}-WA\d+",                  # WhatsApp
+    r"-WA\d{4}",                           # WhatsApp variants
+    r"^FB_IMG_",                           # Facebook
+    r"^received_",                         # Messenger
+    r"^Messenger_",
+    r"^Snapchat-",
+    r"^(tumblr|pinterest)_",
+    r"^photo_\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}",  # Telegram
+    r"^(images|image|download|unnamed)(\s*\(\d+\))?\.\w+$",  # browser "save image"
+    r"^inshot_",
+]
+FORWARD_FOLDER_WORDS = ["whatsapp", "telegram", "messenger", "download", "saved pictures",
+                        "memes", "reddit", "signal", "viber", "wechat"]
+
+# Accidental-shot heuristics on a grayscale copy (0-255)
+ACCIDENTAL_BLACK_P99 = 25     # brightest 1% of pixels still nearly black -> lens covered / pocket
+ACCIDENTAL_WHITE_P1 = 235     # darkest 1% still nearly white -> blown out frame
+ACCIDENTAL_MIN_STD = 5        # almost no variation at all -> blank frame
 
 DEFAULT_MODEL = "ViT-B-32"
 DEFAULT_PRETRAINED = "laion2b_s34b_b79k"
 SCRIPT_DIR = Path(__file__).resolve().parent
-CACHE_VERSION = 2
+CACHE_VERSION = 3
 
 
 def default_review_dir() -> Path:
@@ -178,6 +242,9 @@ def import_imaging():
 # --------------------------------------------------------------------------
 # Cache (SQLite)
 # --------------------------------------------------------------------------
+EXTRA_META = ["make", "model", "taken", "mean", "std", "p1", "p99"]
+
+
 class Cache:
     def __init__(self, path: Path):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -193,7 +260,7 @@ class Cache:
             CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
             CREATE TABLE IF NOT EXISTS files(
                 path TEXT PRIMARY KEY, size INTEGER, mtime_ns INTEGER,
-                width INTEGER, height INTEGER, phash TEXT, sharpness REAL, error TEXT);
+                width INTEGER, height INTEGER, phash TEXT, sharpness REAL, extra TEXT, error TEXT);
             CREATE TABLE IF NOT EXISTS sha(
                 path TEXT PRIMARY KEY, size INTEGER, mtime_ns INTEGER, sha256 TEXT);
             CREATE TABLE IF NOT EXISTS emb(
@@ -205,16 +272,20 @@ class Cache:
         self.db.commit()
 
     def get_meta(self, rec):
-        r = self.db.execute("SELECT size, mtime_ns, width, height, phash, sharpness, error FROM files "
+        r = self.db.execute("SELECT size, mtime_ns, width, height, phash, sharpness, extra, error FROM files "
                             "WHERE path=?", (rec["abs"],)).fetchone()
         if r and r[0] == rec["size"] and r[1] == rec["mtime_ns"]:
-            return {"width": r[2], "height": r[3], "phash": r[4], "sharpness": r[5], "error": r[6]}
+            m = {"width": r[2], "height": r[3], "phash": r[4], "sharpness": r[5], "error": r[7]}
+            m.update(json.loads(r[6] or "{}"))
+            return m
+        return None
         return None
 
     def put_meta(self, rec, meta):
-        self.db.execute("INSERT OR REPLACE INTO files VALUES(?,?,?,?,?,?,?,?)",
+        extra = {k: meta.get(k) for k in EXTRA_META}
+        self.db.execute("INSERT OR REPLACE INTO files VALUES(?,?,?,?,?,?,?,?,?)",
                         (rec["abs"], rec["size"], rec["mtime_ns"], meta["width"], meta["height"],
-                         meta["phash"], meta["sharpness"], meta["error"]))
+                         meta["phash"], meta["sharpness"], json.dumps(extra), meta["error"]))
 
     def get_sha(self, rec):
         r = self.db.execute("SELECT size, mtime_ns, sha256 FROM sha WHERE path=?", (rec["abs"],)).fetchone()
@@ -369,9 +440,11 @@ def analyse(images, args, cache: Cache):
 
         def work(rec):
             out = {"width": None, "height": None, "phash": None, "sharpness": None, "error": None}
+            out.update({k: None for k in EXTRA_META})
             tensor = None
             try:
                 with Image.open(rec["abs"]) as im:
+                    out.update(read_exif(im))
                     im = ImageOps.exif_transpose(im)
                     out["width"], out["height"] = im.size
                     if getattr(im, "format", None) == "JPEG":
@@ -380,6 +453,7 @@ def analyse(images, args, cache: Cache):
                     im.thumbnail((768, 768))
                     out["phash"] = str(imagehash.phash(im))
                     out["sharpness"] = sharpness(im)
+                    out.update(brightness_stats(im))
                     if need_emb:
                         tensor = preprocess(im)
             except Exception as e:  # noqa: BLE001
@@ -474,6 +548,66 @@ def analyse(images, args, cache: Cache):
     return meta, sha, embs, probs
 
 
+def read_exif(im) -> dict:
+    """Camera make/model and capture time (epoch seconds, local clock) if present."""
+    out = {"make": None, "model": None, "taken": None}
+    try:
+        ex = im.getexif()
+    except Exception:  # noqa: BLE001
+        return out
+    if not ex:
+        return out
+    clean = lambda v: (str(v).replace("\x00", "").strip() or None) if v else None  # noqa: E731
+    out["make"], out["model"] = clean(ex.get(0x010F)), clean(ex.get(0x0110))
+    dt = None
+    try:
+        sub = ex.get_ifd(0x8769)
+        dt = sub.get(0x9003) or sub.get(0x9004)
+    except Exception:  # noqa: BLE001
+        pass
+    dt = dt or ex.get(0x0132)
+    if dt:
+        try:
+            out["taken"] = datetime.strptime(str(dt).strip("\x00 ")[:19], "%Y:%m:%d %H:%M:%S").timestamp()
+        except (ValueError, OSError, OverflowError):
+            pass
+    return out
+
+
+def brightness_stats(im) -> dict:
+    import numpy as np
+    from PIL import ImageOps
+    g = ImageOps.grayscale(im)
+    g.thumbnail((256, 256))
+    a = np.asarray(g, dtype=np.float32)
+    p1, p99 = np.percentile(a, [1, 99])
+    return {"mean": round(float(a.mean()), 1), "std": round(float(a.std()), 1),
+            "p1": round(float(p1), 1), "p99": round(float(p99), 1)}
+
+
+def source_hint(rel_path: str) -> str:
+    """Why a file looks forwarded/downloaded, judging by its name or folder ('' if not)."""
+    p = Path(rel_path)
+    for pat in FORWARD_NAME_PATTERNS:
+        if re.search(pat, p.name, re.IGNORECASE):
+            return f"name looks forwarded/downloaded ({p.name})"
+    folders = [f.lower() for f in p.parts[:-1]]
+    for word in FORWARD_FOLDER_WORDS:
+        for f in folders:
+            if word in f:
+                return f"in folder '{f}'"
+    return ""
+
+
+def fmt_time(t) -> str:
+    if not t:
+        return ""
+    try:
+        return datetime.fromtimestamp(t).strftime("%Y-%m-%d %H:%M:%S")
+    except (OSError, OverflowError, ValueError):
+        return ""
+
+
 def sharpness(im) -> float:
     """Edge strength of the sharpest edges (99.5th pct of |Laplacian|) on a 512px
     grayscale copy, normalised for contrast so dark/low-contrast photos aren't
@@ -491,8 +625,10 @@ def sharpness(im) -> float:
     return round(float(np.percentile(lap, 99.5)) * 255.0 / contrast, 2)
 
 
-def hamming_groups(keys, phashes, threshold, embs, clip_min):
-    """Union-find over perceptual hash distance (optionally confirmed by CLIP)."""
+def hamming_groups(keys, phashes, threshold, embs, clip_min, times=None, burst_threshold=-1,
+                   burst_seconds=0):
+    """Union-find over perceptual hash distance (optionally confirmed by CLIP).
+    Shots taken within burst_seconds of each other may differ by up to burst_threshold."""
     import numpy as np
     n = len(keys)
     parent = list(range(n))
@@ -520,15 +656,71 @@ def hamming_groups(keys, phashes, threshold, embs, clip_min):
             b = x.view(np.uint8).reshape(-1, 8)
             return table[b].sum(axis=1)
     dist_to = {}
+    use_burst = times is not None and burst_seconds > 0 and burst_threshold > threshold
+    limit = burst_threshold if use_burst else threshold
     for i in range(n - 1):
         d = popcount(h[i + 1:] ^ h[i])
-        for j in (np.nonzero(d <= threshold)[0] + i + 1).tolist():
+        for j in (np.nonzero(d <= limit)[0] + i + 1).tolist():
+            dij = int(d[j - i - 1])
+            if dij > threshold:  # only allowed as part of a burst
+                if not (times[i] and times[j] and abs(times[i] - times[j]) <= burst_seconds):
+                    continue
             if clip_min > 0 and keys[i] in embs and keys[j] in embs:
                 if float(embs[keys[i]] @ embs[keys[j]]) < clip_min:
                     continue
             dist_to[(i, j)] = int(d[j - i - 1])
             union(i, j)
     return parent, find, union, dist_to
+
+
+def judge_junk(r, m, p, args):
+    """Return (category, score, reason) for a non-duplicate image, or None to keep it."""
+    on = set(args.junk_categories)
+    w, h = m.get("width") or 0, m.get("height") or 0
+
+    # 1. accidental frames: almost black / white / blank (pure pixel statistics)
+    if "accidental" in on and m.get("p99") is not None:
+        if m["p99"] < ACCIDENTAL_BLACK_P99:
+            return "accidental", "1.000", f"almost completely black (brightest pixels {m['p99']:.0f}/255)"
+        if m["p1"] > ACCIDENTAL_WHITE_P1:
+            return "accidental", "1.000", f"almost completely white (darkest pixels {m['p1']:.0f}/255)"
+        if m["std"] < ACCIDENTAL_MIN_STD:
+            return "accidental", "1.000", f"blank frame (contrast {m['std']:.1f})"
+
+    # 2. CLIP content labels
+    if p and r.get("_margin", -1) >= args.junk_margin and r["junk_label"] in on:
+        label, margin = r["junk_label"], r["_margin"]
+        base = f"{label} {p[label]:.2f} vs normal photo {p['normal']:.2f}"
+        has_camera = bool(m.get("make") or m.get("model"))
+        if label == "screenshot" and has_camera:
+            # real screenshots never carry a camera make/model: this is a photo OF a screen
+            return "screen_photo", f"{margin:.3f}", f"{base}; has camera info, so a photo of a screen"
+        if label != "meme":
+            return label, f"{margin:.3f}", base
+        # A real camera photo (make/model in EXIF) is never called a meme. Forwarded and
+        # downloaded images have no camera info; a forwarded-looking name/folder is noted.
+        if has_camera:
+            r["reason"] = f"looks like a meme but has camera info ({r['camera']}) - kept"
+        else:
+            hint = r.get("source_hint", "")
+            return "meme", f"{margin:.3f}", f"{base}; no camera info" + (f"; {hint}" if hint else "")
+
+    # 3. blur: local sharpness, with CLIP as a tie-breaker
+    sh = m.get("sharpness")
+    if "blurry" in on and sh is not None:
+        cm = (p["clip_blurry"] - p["clip_sharp"]) if p else -1.0
+        very_blurry = sh < args.blur_threshold
+        clip_agrees = sh < 2 * args.blur_threshold and cm >= args.junk_margin
+        if very_blurry or clip_agrees:
+            return "blurry", f"{sh:.1f}", (f"sharpness {sh:.1f} (< {args.blur_threshold:g}"
+                                           f"{'' if very_blurry else ' x2, and CLIP says blurry'})")
+        if sh < 2 * args.blur_threshold:
+            r["_blur_border"] = sh
+
+    # 4. tiny images: thumbnails, avatars, icons
+    if "tiny" in on and w and h and max(w, h) < args.tiny_px:
+        return "tiny", str(max(w, h)), f"only {w}x{h} pixels (< {args.tiny_px})"
+    return None
 
 
 def decide(images, meta, sha, embs, probs, args):
@@ -553,7 +745,11 @@ def decide(images, meta, sha, embs, probs, args):
         idx = {k: i for i, k in enumerate(keys)}
         phashes = [meta[k]["phash"] for k in keys]
         threshold = args.near_threshold if not args.no_near else -1
-        parent, find, union, _ = hamming_groups(keys, phashes, threshold, embs, args.near_clip_min)
+        times = [meta[k].get("taken") for k in keys]
+        parent, find, union, _ = hamming_groups(
+            keys, phashes, threshold, embs, args.near_clip_min, times=times,
+            burst_threshold=args.burst_threshold if not args.no_near else -1,
+            burst_seconds=args.burst_seconds)
         # exact matches by sha256 (always grouped)
         by_sha = defaultdict(list)
         for k in keys:
@@ -570,62 +766,65 @@ def decide(images, meta, sha, embs, probs, args):
         for members in sorted((m for m in groups.values() if len(m) > 1), key=lambda m: keys[m[0]]):
             gid += 1
             gname = f"G{gid:05d}"
+            ts = [meta[keys[i]].get("taken") for i in members]
+            burst = (args.burst_seconds > 0 and all(ts) and max(ts) - min(ts) <= args.burst_seconds
+                     and len({sha.get(keys[i]) or keys[i] for i in members}) > 1)
+
             def rank(i):
                 r = rows[keys[i]]
                 px = (r["width"] or 0) * (r["height"] or 0)
-                return (-px, -r["size_bytes"], len(r["path"]), r["path"].lower())
+                sh = meta[keys[i]].get("sharpness") or 0
+                # bursts: same camera, so prefer the sharpest shot; copies: the biggest file
+                return (-px, -sh if burst else 0, -r["size_bytes"], len(r["path"]), r["path"].lower())
             members.sort(key=rank)
             keeper = keys[members[0]]
             kp = int(meta[keeper]["phash"], 16)
-            rows[keeper].update(dup_group=gname, dup_keeper="yes", reason="kept: largest/highest resolution in group")
+            kpx = (rows[keeper]["width"] or 0) * (rows[keeper]["height"] or 0)
+            rows[keeper].update(dup_group=gname, dup_keeper="yes",
+                                reason="kept: sharpest shot of the burst" if burst
+                                else "kept: largest/highest resolution in group")
             for i in members[1:]:
                 k = keys[i]
                 r = rows[k]
                 dist = bin(int(meta[k]["phash"], 16) ^ kp).count("1")
                 exact = k in sha and keeper in sha and sha[k] == sha[keeper]
-                cat = "duplicates_exact" if exact else "duplicates_near"
+                same_px = (r["width"] or 0) * (r["height"] or 0) == kpx
+                if exact:
+                    cat, why = "duplicates_exact", "identical file"
+                elif burst and same_px:
+                    cat, why = "duplicates_burst", f"burst shot, less sharp than (distance {dist})"
+                else:
+                    cat, why = "duplicates_near", f"looks like (phash distance {dist})"
                 r.update(dup_group=gname, dup_keeper="no", category=cat, action="move",
                          phash_dist=dist, score=0 if exact else dist,
-                         reason=f"{'identical file' if exact else f'looks like (phash distance {dist})'}"
-                                f" {rows[keeper]['path']}")
+                         reason=f"{why} {rows[keeper]['path']}")
 
     # ---- junk ------------------------------------------------------------
-    for k, p in probs.items():
-        r = rows[k]
-        junk_label = max(CONTENT_JUNK, key=lambda c: p[c])
-        jp, np_ = p[junk_label], p["normal"]
-        margin = jp - np_
-        r.update(junk_label=junk_label, junk_prob=f"{jp:.3f}", normal_prob=f"{np_:.3f}")
-        r["_margin"] = margin
-        if r["action"] == "move":       # already a duplicate
-            continue
-        if junk_label in args.junk_categories and margin >= args.junk_margin:
-            r.update(category=junk_label, action="move", score=f"{margin:.3f}",
-                     reason=f"{junk_label} {jp:.2f} vs normal photo {np_:.2f}")
-        elif r["category"] == "ok" and r["score"] == "":
-            r["score"] = f"{margin:.3f}"
-
-    # ---- blur --------------------------------------------------------------
-    if not args.no_junk and "blurry" in args.junk_categories:
+    if not args.no_junk:
         for k, r in rows.items():
-            sh = meta.get(k, {}).get("sharpness")
-            if sh is None or r["category"] == "unreadable":
+            if r["category"] == "unreadable":
                 continue
-            r["sharpness"] = sh
-            p = probs.get(k, {})
-            clip_margin = p.get("clip_blurry", 0.0) - p.get("clip_sharp", 1.0)
-            r["clip_blur_margin"] = f"{clip_margin:.3f}" if p else ""
-            if r["action"] == "move":
+            m = meta.get(k, {})
+            p = probs.get(k)
+            r["sharpness"] = m.get("sharpness") if m.get("sharpness") is not None else ""
+            r["camera"] = " ".join(x for x in (m.get("make"), m.get("model")) if x)
+            r["taken"] = fmt_time(m.get("taken"))
+            r["brightness"] = m.get("mean") if m.get("mean") is not None else ""
+            r["source_hint"] = source_hint(r["path"])
+            if p:
+                junk_label = max(CONTENT_JUNK, key=lambda c: p[c])
+                jp, np_ = p[junk_label], p["normal"]
+                r.update(junk_label=junk_label, junk_prob=f"{jp:.3f}", normal_prob=f"{np_:.3f}")
+                r["_margin"] = jp - np_
+                r["clip_blur_margin"] = f"{p['clip_blurry'] - p['clip_sharp']:.3f}"
+            if r["action"] == "move":       # already a duplicate
                 continue
-            # documents/screens/whiteboards are handled above; blur only applies to photos
-            very_blurry = sh < args.blur_threshold
-            clip_agrees = sh < 2 * args.blur_threshold and clip_margin >= args.junk_margin
-            if very_blurry or clip_agrees:
-                r.update(category="blurry", action="move", score=f"{sh:.1f}",
-                         reason=f"sharpness {sh:.1f} (< {args.blur_threshold:g}"
-                                f"{'' if very_blurry else ' x2, and CLIP says blurry'})")
-            elif sh < 2 * args.blur_threshold:
-                r["_blur_border"] = sh
+            verdict = judge_junk(r, m, p, args)
+            if verdict:
+                cat, score, why = verdict
+                r.update(category=cat, action="move", score=score, reason=why)
+            elif "_margin" in r and r["score"] == "":
+                r["score"] = f"{r['_margin']:.3f}"
 
     for r in rows.values():
         if r["action"] == "move":
@@ -638,6 +837,7 @@ def decide(images, meta, sha, embs, probs, args):
 # --------------------------------------------------------------------------
 REPORT_FIELDS = ["path", "category", "action", "score", "dup_group", "dup_keeper", "phash_dist",
                  "junk_label", "junk_prob", "normal_prob", "sharpness", "clip_blur_margin",
+                 "camera", "taken", "brightness", "source_hint",
                  "width", "height", "size_bytes",
                  "reason", "full_path", "dest_path"]
 
@@ -675,6 +875,15 @@ def make_thumbs(rows, thumb_dir: Path, size: int):
                 im.save(out, "JPEG", quality=80)
         except Exception:  # noqa: BLE001
             r["_thumb"] = ""
+
+
+CATEGORY_HELP = {
+    "meme": "Memes, greeting images and forwards: CLIP says meme AND the file has no camera info.",
+    "screen_photo": "Phone photos of a monitor, TV or projector slide.",
+    "sensitive": "Cards, IDs, passports, boarding passes, QR codes and barcodes. "
+                 "Not necessarily junk - consider keeping these somewhere private and safe.",
+    "accidental": "Pocket shots, covered lens, floor/ceiling, blank or black frames.",
+}
 
 
 def write_html(rows, videos, out_dir: Path, args, stats):
@@ -721,17 +930,19 @@ def write_html(rows, videos, out_dir: Path, args, stats):
             parts.append(f'<div class="group"><h3>{e(g[0]["dup_group"])}</h3><div class="grid">{cards}</div></div>')
         sections.append(f'<section id="dups"><h2>Duplicates</h2><p>Green = kept in place, red = would be moved to the review folder.</p>{"".join(parts)}</section>')
     for cat in JUNK_CATEGORIES:
-        blur = cat == "blurry"
+        blur = cat in ("blurry", "tiny")
         items = sorted((r for r in flagged if r["category"] == cat),
                        key=lambda r: float(r["score"]) * (1 if blur else -1))
         if not items:
             continue
         nav.append(f'<a href="#{cat}">{cat.title()} ({len(items)})</a>')
-        cards = "".join(card(r, f'<span class="move">{"sharpness" if blur else "score"} {e(r["score"])}</span> ',
-                             "moved") for r in items)
-        how = (f"Sorted blurriest first (sharpness, lower = blurrier). Threshold: --blur-threshold {args.blur_threshold:g}"
-               if blur else f"Sorted by score (junk probability minus normal-photo probability). "
-                            f"Threshold: --junk-margin {args.junk_margin}")
+        unit = {"blurry": "sharpness", "tiny": "px"}.get(cat, "score")
+        cards = "".join(card(r, f'<span class="move">{unit} {e(r["score"])}</span> ', "moved") for r in items)
+        how = CATEGORY_HELP.get(cat, "") + " " + (
+            f"Sorted blurriest first (sharpness, lower = blurrier). Threshold: --blur-threshold {args.blur_threshold:g}"
+            if cat == "blurry" else f"Smallest first. Threshold: --tiny-px {args.tiny_px}" if cat == "tiny"
+            else f"Sorted by score (junk probability minus normal-photo probability). "
+                 f"Threshold: --junk-margin {args.junk_margin}")
         sections.append(f'<section id="{cat}"><h2>{cat.title()}</h2><p>{how}</p><div class="grid">{cards}</div></section>')
     if borderline:
         nav.append(f'<a href="#borderline">Borderline, not flagged ({len(borderline)})</a>')
@@ -880,6 +1091,11 @@ def parse_args(argv=None):
                    help="max perceptual-hash distance (0-64) for near duplicates; lower = stricter")
     g.add_argument("--near-clip-min", type=float, default=0.90,
                    help="near duplicates must also have CLIP similarity >= this (0 disables)")
+    g.add_argument("--burst-seconds", type=float, default=10,
+                   help="photos taken within this many seconds (EXIF time) are treated as a burst: "
+                        "keep the sharpest. 0 disables")
+    g.add_argument("--burst-threshold", type=int, default=12,
+                   help="max perceptual-hash distance for shots in the same burst")
     g = p.add_argument_group("junk")
     g.add_argument("--no-junk", action="store_true", help="skip junk detection (no model needed)")
     g.add_argument("--junk-margin", type=float, default=0.30,
@@ -888,6 +1104,8 @@ def parse_args(argv=None):
     g.add_argument("--blur-threshold", type=float, default=20.0,
                    help="flag as blurry when sharpness is below this (or below 2x this when CLIP also "
                         "says blurry). Sharp photos are usually 50+. Lower = fewer flags")
+    g.add_argument("--tiny-px", type=int, default=400,
+                   help="flag images whose longest side is below this many pixels")
     g.add_argument("--junk-categories", default=",".join(JUNK_CATEGORIES),
                    help="comma-separated junk categories that may be flagged")
     g.add_argument("--logit-scale", type=float, default=100.0, help=argparse.SUPPRESS)

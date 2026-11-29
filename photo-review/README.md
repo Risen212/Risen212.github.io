@@ -4,7 +4,18 @@ An offline Windows tool for cleaning up an old photo library. It finds:
 
 * **exact duplicates** (identical files, SHA-256)
 * **near duplicates** (resized, recompressed or slightly edited copies: perceptual hash, confirmed by CLIP similarity)
-* **junk**: receipts, documents/paper, screenshots, whiteboards (local CLIP model), and **blurry** shots (CLIP plus a local sharpness measure)
+* **bursts**: several shots taken within seconds of each other. It keeps the sharpest one.
+* **junk**, each category in its own review folder:
+
+| Folder | What goes there | How it's detected |
+|---|---|---|
+| `receipt`, `document`, `screenshot`, `whiteboard` | the obvious ones | local CLIP model |
+| `meme` | memes, "good morning" greetings, quote images, forwarded or downloaded pictures | CLIP says meme **and** the file has no camera info. WhatsApp strips camera info from real family photos too, so "no camera info" alone never flags anything, and a photo *with* camera info is never called a meme |
+| `screen_photo` | phone photos of a monitor, TV or projector slide | CLIP, plus: a "screenshot" that has camera info must be a photo of a screen |
+| `sensitive` | credit/bank cards, IDs, passports, licences, boarding passes, cheques, QR codes, barcodes | CLIP. **Not necessarily junk:** move these somewhere private rather than delete them |
+| `accidental` | pocket shots, covered lens, floor/ceiling, black, white or blank frames | brightness statistics, plus CLIP |
+| `blurry` | out-of-focus or shaky shots | local sharpness measure, plus CLIP |
+| `tiny` | thumbnails, avatars, icons (longest side under 400 px) | image size |
 
 Safety rules:
 
@@ -130,11 +141,16 @@ This moves exactly the rows still marked `move`. A file is skipped if it has cha
 | `--blur-threshold` | `20` | Flags a photo as blurry when its sharpness is below this, or below 2× this when CLIP also says blurry. Sharp photos usually score 50+. |
 | `--near-threshold` | `6` | Max perceptual-hash distance (0–64) for near duplicates. Lower = stricter. |
 | `--near-clip-min` | `0.90` | Near duplicates must also look alike to CLIP. `0` disables this check. |
-| `--junk-categories` | all | e.g. `--junk-categories receipt,screenshot` to flag only those. |
+| `--tiny-px` | `400` | Images whose longest side is smaller than this go to `tiny`. |
+| `--burst-seconds` | `10` | Shots taken within this many seconds of each other (camera time) count as a burst, and the sharpest is kept. `0` turns this off. |
+| `--burst-threshold` | `12` | How different shots in one burst may look (perceptual-hash distance). It's looser than `--near-threshold` because people move between shots. |
+| `--junk-categories` | all | Comma-separated list of categories to flag, from `receipt,document,screenshot,whiteboard,meme,screen_photo,sensitive,accidental,blurry,tiny`. For example, `--junk-categories receipt,screenshot,meme`. |
 | `--no-junk` / `--no-dups` / `--no-near` | | Skip parts of the analysis. `--no-junk` needs no model. |
 | `--review-dir` | `C:\PhotoReview` | Where flagged files go and where the report, logs and cache live. |
 | `--device` | `auto` | `cuda` or `cpu` to force one. |
 | `--batch-size` / `--workers` | `32` / CPU count | Lower these if you run out of GPU memory or RAM. |
+
+The accidental-shot thresholds and the forwarded-file name patterns are listed near the top of `photo_review.py` (`ACCIDENTAL_*`, `FORWARD_NAME_PATTERNS`, `FORWARD_FOLDER_WORDS`).
 
 To change the label wording (for example, to add "a photo of a parking ticket" to receipts), edit `LABELS` at the top of `photo_review.py`.
 
@@ -142,11 +158,17 @@ To change the label wording (for example, to add "a photo of a parking ticket" t
 
 ## How duplicates are resolved
 
-All copies in a group are compared. The tool **keeps** the one with the most pixels, using file size as the tie-breaker, and flags the rest. A flagged copy that is byte-identical to the kept file goes to `duplicates_exact`. Anything else goes to `duplicates_near`. Near-duplicate groups can chain, for example a burst of very similar shots. Check them in the report, where every group is shown with its kept photo.
+All copies in a group are compared. The tool **keeps** the one with the most pixels, using file size as the tie-breaker, and flags the rest. In a **burst** (every shot has a camera time within `--burst-seconds`), it keeps the **sharpest** shot instead. The biggest file in a burst is often the blurry one.
+
+Flagged files go to one of three folders:
+
+* `duplicates_exact`: byte-identical to the kept file.
+* `duplicates_burst`: another shot from the same burst.
+* `duplicates_near`: anything else, such as a resized or recompressed copy. Near-duplicate groups can chain, for example a burst of very similar shots. Check them in the report, where every group is shown with its kept photo.
 
 ## Report columns
 
-`path` (relative to the photo folder), `category` (`ok`, `duplicates_exact`, `duplicates_near`, `receipt`, `document`, `screenshot`, `whiteboard`, `blurry`, `unreadable`, `video`), `action` (`move`, `keep`, `skip`), and `score`. The score is the junk margin for junk categories, sharpness for `blurry`, and hash distance for duplicates. The other columns are `dup_group`, `dup_keeper`, the raw CLIP probabilities, `sharpness`, the image size, `reason`, `full_path` and `dest_path`.
+`path` (relative to the photo folder), `category` (`ok`, `duplicates_exact`, `duplicates_near`, `duplicates_burst`, any junk folder above, `unreadable`, `video`), `action` (`move`, `keep`, `skip`), and `score`. The score is the junk margin for junk categories, sharpness for `blurry`, and hash distance for duplicates. The other columns are `dup_group`, `dup_keeper`, the raw CLIP probabilities, `sharpness`, `camera` (make and model), `taken` (camera time), `brightness`, `source_hint` (a WhatsApp, Facebook or download-style name or folder), the image size, `reason`, `full_path` and `dest_path`.
 
 ## Notes
 
